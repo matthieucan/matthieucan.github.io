@@ -286,8 +286,8 @@
   var copyRawBtn = document.getElementById('copyRaw');
 
   var activeGroup = 0;
-  var activeTone = 0; // 0 = default
-  var current = DATA[0][1][0][0];
+  var current = DATA[0][1][0][0];   // emoji currently rendered (may be a tone variant)
+  var currentBase = current;        // grid-level selection (standalone/base emoji)
   var searchTimer = null;
 
   function popcount(m) {
@@ -296,31 +296,63 @@
     return n;
   }
 
-  function toneMatch(mask) {
-    mask = mask || 0;
-    if (!activeTone) return !mask || popcount(mask) >= 2;
-    var bit = TONE_BITS[activeTone - 1];
-    return mask === bit || (popcount(mask) >= 2 && (mask & bit));
+  // Family key: strip tone modifiers and FE0F so e.g. 🖐🏻, 🖐 and 🖐️ share a family.
+  var TONE_STRIP_RE = /[\u{1F3FB}-\u{1F3FF}\u{FE0F}]/gu;
+  function normKey(s) { return s.replace(TONE_STRIP_RE, ''); }
+
+  // normKey -> { base: emoji|null, tones: Map<mask, emoji> }
+  var families = new Map();
+  // normKeys that have a standalone (base) emoji in the set
+  var baseKeys = new Set();
+
+  function buildFamilies() {
+    DATA.forEach(function (g) {
+      g[1].forEach(function (e) {
+        var key = normKey(e[0]);
+        var fam = families.get(key);
+        if (!fam) { fam = { base: null, tones: new Map() }; families.set(key, fam); }
+        if (!e[2]) {
+          if (!fam.base) fam.base = e[0];
+          baseKeys.add(key);
+        } else {
+          fam.tones.set(e[2], e[0]);
+        }
+      });
+    });
   }
 
-  function buildTones() {
-    TONE_COLORS.forEach(function (color, i) {
+  // Tone swatches for the current emoji: only the tones that actually exist.
+  // Clicking a swatch switches the emoji to that variant and re-renders immediately.
+  function renderTones() {
+    tonesEl.innerHTML = '';
+    var fam = families.get(normKey(currentBase));
+    if (!fam) return;
+    var toneIdx = [];
+    fam.tones.forEach(function (v, mask) {
+      if (popcount(mask) === 1) toneIdx.push(TONE_BITS.indexOf(mask));
+    });
+    toneIdx.sort(function (a, b) { return a - b; });
+    if (!fam.base && toneIdx.length === 0) return; // nothing selectable
+    function swatch(i, title) {
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.title = i === 0 ? 'Default tone' : 'Skin tone ' + i;
-      var swatch = document.createElement('span');
-      swatch.style.background = color;
-      btn.appendChild(swatch);
-      if (i === 0) btn.classList.add('active');
+      btn.title = title;
+      var sw = document.createElement('span');
+      sw.style.background = TONE_COLORS[i];
+      btn.appendChild(sw);
+      if ((i === 0 && current === fam.base) ||
+          (i > 0 && current === fam.tones.get(TONE_BITS[i - 1]))) btn.classList.add('active');
       btn.addEventListener('click', function () {
-        activeTone = i;
-        Array.prototype.forEach.call(tonesEl.children, function (b, j) {
-          b.classList.toggle('active', j === i);
-        });
-        if (!searchEl.value) renderGrid();
+        var target = i === 0 ? fam.base : fam.tones.get(TONE_BITS[i - 1]);
+        if (!target) return;
+        current = target;
+        renderTones();
+        render();
       });
       tonesEl.appendChild(btn);
-    });
+    }
+    if (fam.base) swatch(0, 'Default tone');
+    toneIdx.forEach(function (i) { swatch(i + 1, 'Skin tone'); });
   }
 
   function buildTabs() {
@@ -354,7 +386,9 @@
     } else {
       var all = DATA[activeGroup][1];
       all.forEach(function (e) {
-        if (toneMatch(e[2])) list.push(e);
+        // Hide single-tone variants whose standalone base exists — those are
+        // reachable via the tone swatches. Others (no base emoji) stay visible.
+        if (!e[2] || popcount(e[2]) >= 2 || !baseKeys.has(normKey(e[0]))) list.push(e);
       });
       gridCount.textContent = DATA[activeGroup][0] + ' · ' + list.length.toLocaleString() + ' emoji';
     }
@@ -367,18 +401,19 @@
       btn.title = e[1];
       btn.setAttribute('role', 'option');
       btn.dataset.emoji = e[0];
-      if (e[0] === current) btn.classList.add('selected');
+      if (e[0] === currentBase) btn.classList.add('selected');
       frag.appendChild(btn);
     });
     grid.appendChild(frag);
   }
 
-  function select(emoji) {
+  function applyEmoji(emoji) {
     current = emoji;
-    custom.value = '';
-    searchEl.value = '';
+    var fam = families.get(normKey(emoji));
+    currentBase = (fam && fam.base) ? fam.base : emoji;
+    renderTones();
     Array.prototype.forEach.call(grid.children, function (b) {
-      b.classList.toggle('selected', b.dataset.emoji === current);
+      b.classList.toggle('selected', b.dataset.emoji === currentBase);
     });
     render();
   }
@@ -438,18 +473,17 @@
 
   grid.addEventListener('click', function (ev) {
     var btn = ev.target.closest('button');
-    if (btn && btn.dataset.emoji) select(btn.dataset.emoji);
+    if (!btn || !btn.dataset.emoji) return;
+    custom.value = '';
+    searchEl.value = '';
+    applyEmoji(btn.dataset.emoji);
   });
 
   custom.addEventListener('input', function () {
     var v = custom.value.trim();
     if (!v) return;
-    current = v;
     searchEl.value = '';
-    Array.prototype.forEach.call(grid.children, function (b) {
-      b.classList.toggle('selected', b.dataset.emoji === current);
-    });
-    render();
+    applyEmoji(v);
   });
 
   searchEl.addEventListener('input', function () {
@@ -476,9 +510,10 @@
     copyText(idx >= 0 ? v.slice(idx + 1) : v, copyRawBtn);
   });
 
-  buildTones();
+  buildFamilies();
   buildTabs();
   renderGrid();
+  renderTones();
   render();
 })();
 </script>
